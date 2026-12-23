@@ -1,0 +1,26 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Go build outputs
+/bin/
+/build/
+/dist/
+/kairo
+*.exe
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
