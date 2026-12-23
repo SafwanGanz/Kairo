@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	setupmodule "github.com/safwanganz/Kairo/internal/modules/setup"
 	"github.com/bwmarrin/discordgo"
+	setupmodule "github.com/safwanganz/Kairo/internal/modules/setup"
 )
 
 func (c *Client) deploySetup(s *discordgo.Session, interaction *discordgo.InteractionCreate, setup setupmodule.Session) {
@@ -88,7 +88,12 @@ func (c *Client) deploySetup(s *discordgo.Session, interaction *discordgo.Intera
 				if categoryID == "" {
 					data := discordgo.GuildChannelCreateData{Name: category.Name, Type: discordgo.ChannelTypeGuildCategory}
 					if category.Key == "staff" {
-						data.PermissionOverwrites = c.staffOverwrites(setup.GuildID)
+						overwrites, err := c.staffOverwrites(s, setup.GuildID)
+						if err != nil {
+							appendFailure("staff-overwrites", "category", "", err)
+							continue
+						}
+						data.PermissionOverwrites = overwrites
 					}
 					created, createErr := s.GuildChannelCreateComplex(setup.GuildID, data)
 					if createErr != nil {
@@ -154,9 +159,11 @@ func (c *Client) deploySetup(s *discordgo.Session, interaction *discordgo.Intera
 	if err := c.setup.Finish(ctx, setup.ID, setup.GuildID, setup.Configuration, failures); err != nil {
 		c.log.Error("finish setup deployment", "session_id", setup.ID, "error", err)
 		failures = append(failures, "save deployment result: "+err.Error())
+	} else {
+		c.invalidateFeatureCache(setup.GuildID)
 	}
 	if len(failures) == 0 {
-		message := fmt.Sprintf("Kairo created or reused %d categories, %d channels and %d roles. Selected module preferences are saved; runtime features need their modules configured separately.", len(setup.Configuration.Categories), channelCount(setup.Configuration), len(setup.Configuration.Roles))
+		message := fmt.Sprintf("Kairo created or reused %d categories, %d channels and %d roles. Selected features are now active.", len(setup.Configuration.Categories), channelCount(setup.Configuration), len(setup.Configuration.Roles))
 		if welcomeMessagePublished {
 			message += " The welcome channel is public and its welcome message is visible to everyone."
 		}
@@ -278,21 +285,45 @@ func (c *Client) botGuildPermissions(s *discordgo.Session, guildID string) (int6
 	return permissions, nil
 }
 
-func (c *Client) staffOverwrites(guildID string) []*discordgo.PermissionOverwrite {
-	roles, err := c.session.GuildRoles(guildID)
+func (c *Client) staffOverwrites(s *discordgo.Session, guildID string) ([]*discordgo.PermissionOverwrite, error) {
+	if s.State == nil || s.State.User == nil {
+		return nil, fmt.Errorf("Kairo's gateway identity is unavailable")
+	}
+	roles, err := s.GuildRoles(guildID)
 	if err != nil {
-		return []*discordgo.PermissionOverwrite{{ID: guildID, Type: discordgo.PermissionOverwriteTypeRole, Deny: discordgo.PermissionViewChannel}}
+		return nil, fmt.Errorf("read roles for staff permissions: %w", err)
+	}
+	botMember, err := s.GuildMember(guildID, s.State.User.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read Kairo's roles for staff permissions: %w", err)
 	}
 	allowed := []string{"♛ 𝙊𝙒𝙉𝙀𝙍", "✦ 𝘼𝘿𝙈𝙄𝙉", "⚔ 𝙈𝙊𝘿", "🛡 𝙎𝙐𝙋𝙋𝙊𝙍𝙏"}
-	overwrites := []*discordgo.PermissionOverwrite{{ID: guildID, Type: discordgo.PermissionOverwriteTypeRole, Deny: discordgo.PermissionViewChannel}}
+	overwriteByID := map[string]*discordgo.PermissionOverwrite{
+		guildID: {ID: guildID, Type: discordgo.PermissionOverwriteTypeRole, Deny: discordgo.PermissionViewChannel},
+	}
 	for _, role := range roles {
 		for _, name := range allowed {
 			if role.Name == name {
-				overwrites = append(overwrites, &discordgo.PermissionOverwrite{ID: role.ID, Type: discordgo.PermissionOverwriteTypeRole, Allow: discordgo.PermissionViewChannel | discordgo.PermissionSendMessages | discordgo.PermissionReadMessageHistory})
+				overwriteByID[role.ID] = &discordgo.PermissionOverwrite{ID: role.ID, Type: discordgo.PermissionOverwriteTypeRole, Allow: discordgo.PermissionViewChannel | discordgo.PermissionSendMessages | discordgo.PermissionReadMessageHistory}
 			}
 		}
 	}
-	return overwrites
+	for _, roleID := range botMember.Roles {
+		if roleID == guildID {
+			continue
+		}
+		overwrite := overwriteByID[roleID]
+		if overwrite == nil {
+			overwrite = &discordgo.PermissionOverwrite{ID: roleID, Type: discordgo.PermissionOverwriteTypeRole}
+			overwriteByID[roleID] = overwrite
+		}
+		overwrite.Allow |= discordgo.PermissionViewChannel | discordgo.PermissionSendMessages | discordgo.PermissionReadMessageHistory
+	}
+	overwrites := make([]*discordgo.PermissionOverwrite, 0, len(overwriteByID))
+	for _, overwrite := range overwriteByID {
+		overwrites = append(overwrites, overwrite)
+	}
+	return overwrites, nil
 }
 
 func (c *Client) storeSetupChannel(ctx context.Context, setup setupmodule.Session, key, name, id string, kind discordgo.ChannelType) error {

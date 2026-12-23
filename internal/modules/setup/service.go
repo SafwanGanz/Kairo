@@ -198,12 +198,17 @@ func (s *Service) Finish(ctx context.Context, sessionID, guildID string, configu
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `INSERT INTO setup_configurations(guild_id,session_id,configuration,updated_at) VALUES ($1,$2,$3::jsonb,now()) ON CONFLICT(guild_id) DO UPDATE SET session_id=EXCLUDED.session_id,configuration=EXCLUDED.configuration,updated_at=now()`, guildID, sessionID, string(configurationJSON)); err != nil {
-		return err
-	}
-	for module, enabled := range configuration.Features {
-		if _, err = tx.Exec(ctx, `INSERT INTO guild_modules(guild_id,module_key,enabled,updated_at) VALUES ($1,$2,$3,now()) ON CONFLICT(guild_id,module_key) DO UPDATE SET enabled=EXCLUDED.enabled,updated_at=now()`, guildID, module, enabled); err != nil {
+	if len(failures) == 0 {
+		if _, err = tx.Exec(ctx, `INSERT INTO setup_configurations(guild_id,session_id,configuration,updated_at) VALUES ($1,$2,$3::jsonb,now()) ON CONFLICT(guild_id) DO UPDATE SET session_id=EXCLUDED.session_id,configuration=EXCLUDED.configuration,updated_at=now()`, guildID, sessionID, string(configurationJSON)); err != nil {
 			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE guild_modules SET enabled=false,updated_at=now() WHERE guild_id=$1`, guildID); err != nil {
+			return err
+		}
+		for module, enabled := range configuration.Features {
+			if _, err = tx.Exec(ctx, `INSERT INTO guild_modules(guild_id,module_key,enabled,updated_at) VALUES ($1,$2,$3,now()) ON CONFLICT(guild_id,module_key) DO UPDATE SET enabled=EXCLUDED.enabled,updated_at=now()`, guildID, module, enabled); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err = tx.Exec(ctx, `UPDATE setup_deployments SET status=$1,result=$2::jsonb,completed_at=now() WHERE session_id=$3`, status, string(result), sessionID); err != nil {

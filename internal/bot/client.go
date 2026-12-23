@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
-	setupmodule "github.com/safwanganz/Kairo/internal/modules/setup"
 	"github.com/bwmarrin/discordgo"
 	"github.com/jackc/pgx/v5/pgxpool"
+	setupmodule "github.com/safwanganz/Kairo/internal/modules/setup"
 )
 
 type Client struct {
@@ -17,6 +19,15 @@ type Client struct {
 	db      *pgxpool.Pool
 	log     *slog.Logger
 	setup   *setupmodule.Service
+
+	featureMu     sync.RWMutex
+	featureCache  map[string]moduleCacheEntry
+	rateMu        sync.Mutex
+	messageRates  map[string][]time.Time
+	rateCleanupAt time.Time
+	joinMu        sync.Mutex
+	joinTimes     map[string][]time.Time
+	joinAlertAt   map[string]time.Time
 }
 
 func previewComponents(id string) []discordgo.MessageComponent {
@@ -34,10 +45,28 @@ func New(token string, db *pgxpool.Pool, log *slog.Logger) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create Discord session: %w", err)
 	}
-	s.Identify.Intents = discordgo.IntentsGuilds
-	c := &Client{session: s, db: db, log: log, setup: setupmodule.NewService(db)}
+	s.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMembers | discordgo.IntentsGuildMessages | discordgo.IntentsMessageContent | discordgo.IntentsGuildBans
+	c := &Client{
+		session:      s,
+		db:           db,
+		log:          log,
+		setup:        setupmodule.NewService(db),
+		featureCache: make(map[string]moduleCacheEntry),
+		messageRates: make(map[string][]time.Time),
+		joinTimes:    make(map[string][]time.Time),
+		joinAlertAt:  make(map[string]time.Time),
+	}
 	s.AddHandler(c.onReady)
 	s.AddHandler(c.onGuildCreate)
+	s.AddHandler(c.onGuildMemberAdd)
+	s.AddHandler(c.onGuildMemberRemove)
+	s.AddHandler(c.onMessageCreate)
+	s.AddHandler(c.onMessageDelete)
+	s.AddHandler(c.onChannelCreate)
+	s.AddHandler(c.onChannelDelete)
+	s.AddHandler(c.onGuildRoleCreate)
+	s.AddHandler(c.onGuildRoleDelete)
+	s.AddHandler(c.onGuildBanAdd)
 	s.AddHandler(c.onInteraction)
 	return c, nil
 }
@@ -57,6 +86,7 @@ func (c *Client) onReady(s *discordgo.Session, event *discordgo.Ready) {
 		{Name: "about", Description: "Show information about Kairo"},
 		{Name: "setup", Description: "Configure this server with the Kairo setup wizard", DefaultMemberPermissions: permissionPointer(discordgo.PermissionAdministrator)},
 	}
+	commands = append(commands, communityCommands()...)
 	registered, err := s.ApplicationCommandBulkOverwrite(event.User.ID, "", commands)
 	if err != nil {
 		c.log.Error("register application commands", "error", err)
@@ -90,12 +120,16 @@ func (c *Client) onInteraction(s *discordgo.Session, i *discordgo.InteractionCre
 			c.startSetup(s, i)
 			return
 		}
+		if c.handleCommunityCommand(s, i) {
+			return
+		}
 		content := map[string]string{"ping": "Pong!", "about": "Kairo is a Discord server management platform."}[name]
 		if content != "" {
 			c.respond(s, i, content)
 		}
 	case discordgo.InteractionMessageComponent:
 		c.handleSetupComponent(s, i)
+		c.handleCommunityComponent(s, i)
 	case discordgo.InteractionModalSubmit:
 		c.handleSetupModal(s, i)
 	}
@@ -197,9 +231,17 @@ func (c *Client) handleSetupComponent(s *discordgo.Session, i *discordgo.Interac
 		}
 		c.saveAndShow(s, i, session)
 	case "features":
-		options := []discordgo.SelectMenuOption{{Label: "Welcome and onboarding", Value: "welcome", Default: session.Configuration.Features["welcome"]}, {Label: "Auto moderation", Value: "automod", Default: session.Configuration.Features["automod"]}, {Label: "Security monitoring", Value: "security", Default: session.Configuration.Features["security"]}, {Label: "Logging", Value: "logging", Default: session.Configuration.Features["logging"]}}
-		component := discordgo.ActionsRow{Components: []discordgo.MessageComponent{discordgo.SelectMenu{MenuType: discordgo.StringSelectMenu, CustomID: "ks:" + session.ID + ":choose_features", Placeholder: "Choose modules to store in setup config", MinValues: intPointer(0), MaxValues: len(options), Options: options}}}
-		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseUpdateMessage, Data: &discordgo.InteractionResponseData{Content: overview(session) + "\n\nSelected module settings are saved by setup. A module is only activated after its implementation is available.", Components: []discordgo.MessageComponent{component, backRow(session.ID)}}}); err != nil {
+		options := []discordgo.SelectMenuOption{
+			{Label: "Welcome and onboarding", Value: "welcome", Default: session.Configuration.Features["welcome"]},
+			{Label: "Self-assignable roles", Value: "self_roles", Default: session.Configuration.Features["self_roles"]},
+			{Label: "Polls", Value: "polls", Default: session.Configuration.Features["polls"]},
+			{Label: "Suggestions", Value: "suggestions", Default: session.Configuration.Features["suggestions"]},
+			{Label: "Auto moderation", Value: "automod", Default: session.Configuration.Features["automod"]},
+			{Label: "Security monitoring", Value: "security", Default: session.Configuration.Features["security"]},
+			{Label: "Audit logging", Value: "logging", Default: session.Configuration.Features["logging"]},
+		}
+		component := discordgo.ActionsRow{Components: []discordgo.MessageComponent{discordgo.SelectMenu{MenuType: discordgo.StringSelectMenu, CustomID: "ks:" + session.ID + ":choose_features", Placeholder: "Select features to enable", MinValues: intPointer(0), MaxValues: len(options), Options: options}}}
+		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseUpdateMessage, Data: &discordgo.InteractionResponseData{Content: overview(session) + "\n\nSelected features activate after setup deployment. Only selected modules will run.", Components: []discordgo.MessageComponent{component, backRow(session.ID)}}}); err != nil {
 			c.log.Error("show feature selector", "error", err)
 		}
 	case "choose_features":
@@ -337,5 +379,6 @@ func preview(s setupmodule.Session) string {
 			features = append(features, name)
 		}
 	}
-	return fmt.Sprintf("**KAIRO SETUP — FINAL REVIEW**\nCommunity: **%s**\nCategories: **%d**\nChannels: **%d total (%d voice)**\nRoles: **%d**\nSelected feature settings: **%s**\n\nDeploy creates missing roles, categories and channels and reuses exact name matches. It does not rewrite permissions on existing channels. Feature selections are stored for follow-up module configuration; they are not reported as active services.", s.Configuration.CommunityName, len(s.Configuration.Categories), channels, voices, len(s.Configuration.Roles), strings.Join(features, ", "))
+	sort.Strings(features)
+	return fmt.Sprintf("**KAIRO SETUP — FINAL REVIEW**\nCommunity: **%s**\nCategories: **%d**\nChannels: **%d total (%d voice)**\nRoles: **%d**\nEnabled modules: **%s**\n\nDeploy creates missing roles and channels, reuses exact name matches, and activates the selected modules.", s.Configuration.CommunityName, len(s.Configuration.Categories), channels, voices, len(s.Configuration.Roles), strings.Join(features, ", "))
 }
