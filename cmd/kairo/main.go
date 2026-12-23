@@ -9,9 +9,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/SafwanGanz/Kairo/internal/bot"
-	"github.com/SafwanGanz/Kairo/internal/config"
-	"github.com/SafwanGanz/Kairo/internal/database"
+	"github.com/safwanganz/Kairo/internal/bot"
+	"github.com/safwanganz/Kairo/internal/config"
+	"github.com/safwanganz/Kairo/internal/database"
 )
 
 func main() {

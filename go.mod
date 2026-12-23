@@ -1,4 +1,4 @@
-module github.com/SafwanGanz/Kairo
+module github.com/safwanganz/Kairo
 
 go 1.27.0
 

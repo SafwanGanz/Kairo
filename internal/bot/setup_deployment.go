@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	setupmodule "github.com/SafwanGanz/Kairo/internal/modules/setup"
+	setupmodule "github.com/safwanganz/Kairo/internal/modules/setup"
 	"github.com/bwmarrin/discordgo"
 )
 
